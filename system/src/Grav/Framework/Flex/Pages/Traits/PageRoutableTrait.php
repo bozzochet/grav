@@ -52,7 +52,8 @@ trait PageRoutableTrait
                     return '';
                 }
 
-                return $value ?? Grav::instance()['config']->get('system.pages.append_url_extension', '');
+                // Only a scalar can be appended to the URL; a list or map falls back to the system config.
+                return is_scalar($value) ? (string)$value : Grav::instance()['config']->get('system.pages.append_url_extension', '');
             }
         );
     }
@@ -181,14 +182,14 @@ trait PageRoutableTrait
      */
     public function route($var = null): ?string
     {
-        if (null !== $var) {
+        if (is_string($var)) {
             // TODO: not the best approach, but works...
             $this->setNestedProperty('header.routes.default', $var);
         }
 
         // Return default route if given.
         $default = $this->getNestedProperty('header.routes.default');
-        if (is_string($default)) {
+        if (is_string($default) && Pages::isLocalRoute($default)) {
             return $default;
         }
 
@@ -278,9 +279,10 @@ trait PageRoutableTrait
             $this->setNestedProperty('header.routes.aliases', (array)$var);
         }
 
-        $aliases = (array)$this->getNestedProperty('header.routes.aliases');
+        // Only strings can be routes; anything else in the header is ignored, as route() does.
+        $aliases = array_values(array_filter((array)$this->getNestedProperty('header.routes.aliases'), 'is_string'));
         $default = $this->getNestedProperty('header.routes.default');
-        if ($default) {
+        if (is_string($default) && $default !== '' && Pages::isLocalRoute($default)) {
             $aliases[] = $default;
         }
 
@@ -389,10 +391,13 @@ trait PageRoutableTrait
             $var,
             function ($value) {
                 if (null === $value) {
-                    $value = $this->getMasterKey() ?: $this->getKey();
+                    $storageKey = $this->getMasterKey();
+                    $value = '' !== $storageKey ? $storageKey : $this->getKey();
                 }
 
-                return Utils::basename($value) ?: null;
+                $value = Utils::basename($value);
+
+                return '' !== $value ? $value : null;
             }
         );
     }
@@ -411,8 +416,9 @@ trait PageRoutableTrait
             function ($value) {
                 if (null === $value) {
                     $filesystem = Filesystem::getInstance(false);
-                    $value = $this->getMasterKey() ?: $this->getKey();
-                    $value = ltrim($filesystem->dirname("/{$value}"), '/') ?: '';
+                    $storageKey = $this->getMasterKey();
+                    $value = '' !== $storageKey ? $storageKey : $this->getKey();
+                    $value = ltrim($filesystem->dirname("/{$value}"), '/');
                 }
 
                 return $value;
@@ -440,10 +446,15 @@ trait PageRoutableTrait
         // Use filesystem as \dirname() does not work in Windows because of '/foo' becomes '\'.
         $filesystem = Filesystem::getInstance(false);
         $directory = $this->getFlexDirectory();
-        $parentKey = ltrim($filesystem->dirname("/{$this->getKey()}"), '/');
+        // Key is the route of the page and more than one folder can have it (`03.team`, `Team`). Parent is the
+        // folder the page is in, which only the storage key can tell. New pages do not have a storage key yet.
+        $storageKey = $this->getMasterKey();
+        $parentKey = ltrim($filesystem->dirname('/' . ('' !== $storageKey ? $storageKey : $this->getKey())), '/');
         if ('' !== $parentKey) {
-            $parent = $directory->getObject($parentKey);
-            $language = $this->getLanguage();
+            $parent = $directory->getObject($parentKey, '' !== $storageKey ? 'storage_key' : null);
+            // A page file without a language suffix is in the default language. The parent found by its folder has a
+            // header only if it has such a file, too: it may keep the default language in `<template>.<language>.md`.
+            $language = $this->getLanguage() ?: Grav::instance()['language']->getDefault();
             if ($language && $parent && method_exists($parent, 'getTranslation')) {
                 $parent = $parent->getTranslation($language) ?? $parent;
             }
@@ -502,9 +513,9 @@ trait PageRoutableTrait
     {
         $grav = Grav::instance();
         $uri_path = rtrim(urldecode($grav['uri']->path()), '/') ?: '/';
-        $routes = $grav['pages']->routes();
+        $path = $grav['pages']->routePath($uri_path);
 
-        return isset($routes[$uri_path]) && $routes[$uri_path] === $this->path();
+        return null !== $path && $path === $this->path();
     }
 
     /**
@@ -516,26 +527,11 @@ trait PageRoutableTrait
     public function activeChild(): bool
     {
         $grav = Grav::instance();
-        /** @var Uri $uri */
-        $uri = $grav['uri'];
         /** @var Pages $pages */
         $pages = $grav['pages'];
-        $uri_path = rtrim(urldecode($uri->path()), '/');
-        $routes = $pages->routes();
+        $path = $this->path();
 
-        if (isset($routes[$uri_path])) {
-            $page = $pages->find($uri->route());
-            /** @var PageInterface|null $child_page */
-            $child_page = $page ? $page->parent() : null;
-            while ($child_page && !$child_page->root()) {
-                if ($this->path() === $child_page->path()) {
-                    return true;
-                }
-                $child_page = $child_page->parent();
-            }
-        }
-
-        return false;
+        return null !== $path && isset($pages->activeTrail()[$path]);
     }
 
     /**

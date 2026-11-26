@@ -38,6 +38,7 @@ use RocketTheme\Toolbox\ResourceLocator\UniformResourceLocator;
 use RuntimeException;
 use SplFileInfo;
 use Symfony\Component\EventDispatcher\EventDispatcher;
+use Throwable;
 use Whoops\Exception\ErrorException;
 use Collator;
 use function array_key_exists;
@@ -66,6 +67,10 @@ class Pages
 
     /** Page count from which system.pages.lazy_index: auto uses the lazy page index. */
     protected const LAZY_INDEX_AUTO_PAGES = 1000;
+
+    /** Claims on a route, weakest first: a `routes` header, the place of a routable page in the page tree. */
+    protected const ROUTE_CLAIM_HEADER = 1;
+    protected const ROUTE_CLAIM_PAGE = 2;
 
     /** @var FlexDirectory|null */
     private $directory;
@@ -98,6 +103,10 @@ class Pages
     protected $ignore_folders;
     /** @var bool */
     protected $ignore_hidden;
+    /** @var array<string,string> Page folder for each page id (see PageIdentity), when ids are on. */
+    protected $uuids = [];
+    /** @var bool Whether the running build records page ids (system.pages.uuid). */
+    protected $uuid_index = false;
     /** @var string */
     protected $check_method;
     /** @var string */
@@ -122,6 +131,8 @@ class Pages
     protected $children_lazy = false;
     /** @var bool Sort orders live in the index store; $this->sort only overlays runtime-built orders and memoized reads. */
     protected $sort_lazy = false;
+    /** @var array{0:string,1:array<string,true>}|null Ancestor paths of the page the current URI points at, keyed by that URI. */
+    protected $active_trail;
     /** @var array<string,int|false>|null Folders and files the running rebuild has seen, with their modification times. */
     protected $scan_paths;
     /** @var array<string,array>|null Folder listings the previous rebuild recorded: folder => [mtime, time recorded, entries]. */
@@ -369,6 +380,7 @@ class Pages
     public function reset(): void
     {
         $this->initialized = false;
+        $this->active_trail = null;
 
         $this->init();
     }
@@ -392,6 +404,8 @@ class Pages
         $this->index = [];
         $this->children = [];
         $this->routes = [];
+        $this->uuids = [];
+        $this->uuid_index = PageIdentity::enabled();
 
         if (!$this->check_method) {
             $this->setCheckMethod($config->get('system.cache.check.method', 'file'));
@@ -598,6 +612,47 @@ class Pages
     }
 
     /**
+     * Resolve a single route to its page path without loading the full route
+     * map (a point lookup against the index store when the map is lazy).
+     *
+     * @param string $route
+     * @return string|null
+     */
+    public function routePath(string $route): ?string
+    {
+        return $this->routeToPath($route);
+    }
+
+    /**
+     * Paths of the ancestors (root excluded) of the page the current URI points
+     * at, as a set. Navigation templates ask activeChild() of every menu item, so
+     * the parent walk runs once per URI instead of once per item.
+     *
+     * @return array<string,true>
+     */
+    public function activeTrail(): array
+    {
+        $grav = Grav::instance();
+        /** @var Uri $uri */
+        $uri = $grav['uri'];
+        $key = $uri->path() . "\0" . $uri->route();
+        if (null === $this->active_trail || $this->active_trail[0] !== $key) {
+            $trail = [];
+            if (null !== $this->routePath(rtrim(urldecode($uri->path()), '/'))) {
+                $page = $this->find($uri->route());
+                $parent = $page ? $page->parent() : null;
+                while ($parent && !$parent->root()) {
+                    $trail[$parent->path()] = true;
+                    $parent = $parent->parent();
+                }
+            }
+            $this->active_trail = [$key, $trail];
+        }
+
+        return $this->active_trail[1];
+    }
+
+    /**
      * Resolve a route to a page path, using the index store for point lookups
      * when the route map is lazy.
      *
@@ -709,8 +764,10 @@ class Pages
             foreach ($context['taxonomies'] as $taxonomy) {
                 $param = $uri->param(rawurlencode((string) $taxonomy));
                 $items = is_string($param) ? explode(',', $param) : [];
-                foreach ($items as $item) {
-                    $params['taxonomies'][$taxonomy][] = htmlspecialchars_decode(rawurldecode($item), ENT_QUOTES);
+                $items = array_map(static fn($item) => htmlspecialchars_decode(rawurldecode($item), ENT_QUOTES), $items);
+                // The list comes from the URL: a repeated value filters nothing more, so do not let it grow the list.
+                foreach (array_unique($items) as $item) {
+                    $params['taxonomies'][$taxonomy][] = $item;
                 }
             }
         }
@@ -736,7 +793,9 @@ class Pages
                 $test = $page->taxonomy()[$taxonomy] ?? [];
                 foreach ($items as $item) {
                     if (!$test || !in_array($item, $test, true)) {
+                        // One missing value is enough to drop the page, there is nothing left to test.
                         $collection->remove($page->path());
+                        break;
                     }
                 }
             }
@@ -846,6 +905,9 @@ class Pages
             $sort_flags = $params['order']['sort_flags'] ?? null;
 
             if (is_array($sort_flags)) {
+                // The names come from page frontmatter and from collection() calls in page content, so only names of
+                // sort flags (SORT_NATURAL, Collator::SORT_STRING, ...) are resolved; anything else is ignored.
+                $sort_flags = array_filter($sort_flags, static fn($flag) => is_string($flag) && preg_match('/^(Collator::)?SORT_[A-Z_]+$/D', $flag) && defined($flag));
                 $sort_flags = array_map('constant', $sort_flags); //transform strings to constant value
                 $sort_flags = array_reduce($sort_flags, static fn($a, $b) => $a | $b, 0); //merge constant values using bit or
             }
@@ -891,9 +953,13 @@ class Pages
             // Format: @command.param: { attr1: value1, attr2: value2 }
             $cmd = (string)key($value);
             $params = (array)current($value);
+        } elseif (!is_array($value)) {
+            // Neither a command nor a list of commands: it selects nothing. Cast to a list,
+            // a number or a boolean would hold itself and be evaluated again without end.
+            return new Collection();
         } else {
             $result = [];
-            foreach ((array)$value as $key => $val) {
+            foreach ($value as $key => $val) {
                 if (is_int($key)) {
                     $result = $result + $this->evaluate($val, $self)->toArray();
                 } else {
@@ -1058,8 +1124,10 @@ class Pages
             return [];
         }
 
-        $lookup = md5(json_encode($items) . json_encode($orderManual) . $orderBy . $orderDir);
-        if (!isset($this->sortOf($lookup)[$orderBy])) {
+        // The lookup key is a per-request memo, never a stored folder path, so
+        // check memory only: asking the index store for it is always a miss.
+        $lookup = hash('xxh128', serialize([$items, $orderManual, $orderBy, $orderDir]));
+        if (!isset($this->sort[$lookup][$orderBy])) {
             $this->buildSort($lookup, $items, $orderBy, $orderManual, $sort_flags);
         }
 
@@ -1113,22 +1181,8 @@ class Pages
             $instance = $this->loadIndexedPage($path);
         } elseif (is_string($instance)) {
             if ($this->directory) {
-                /** @var Language $language */
-                $language = $this->grav['language'];
-                $lang = $language->getActive();
-                if ($lang) {
-                    $languages = $language->getFallbackLanguages($lang, true);
-                    $key = $instance;
-                    $instance = null;
-                    foreach ($languages as $code) {
-                        $test = $code ? $key . ':' . $code : $key;
-                        if (($instance = $this->directory->getObject($test, 'flex_key')) !== null) {
-                            break;
-                        }
-                    }
-                } else {
-                    $instance = $this->directory->getObject($instance, 'flex_key');
-                }
+                // The key names the translation picked for the active language when the index was built.
+                $instance = $this->directory->getObject($instance, 'flex_key');
             }
 
             if ($instance instanceof PageInterface) {
@@ -1279,6 +1333,81 @@ class Pages
     }
 
     /**
+     * Find a page by the id of its folder (see PageIdentity).
+     *
+     * Answers from the pages index, so it only knows ids while
+     * `system.pages.uuid` is on (otherwise it returns null) and only for
+     * folders that had their id when the pages were last indexed.
+     *
+     * @param string $uuid
+     * @return PageInterface|null
+     */
+    public function findByUuid(string $uuid): ?PageInterface
+    {
+        $path = $this->uuidPath($uuid);
+
+        return $path !== null ? $this->get($path) : null;
+    }
+
+    /**
+     * Whether the pages are initialized with an index of page ids (page ids
+     * are on), so uuidPath() knows every indexed folder's id.
+     *
+     * @return bool
+     */
+    public function hasUuidIndex(): bool
+    {
+        return $this->initialized && $this->uuid_index;
+    }
+
+    /**
+     * Folder the pages index holds for a page id, or null when the pages
+     * aren't initialized, ids are off, or no folder had the id when the
+     * pages were indexed. A folder that has lost the id since is not returned.
+     *
+     * @param string $uuid
+     * @return string|null
+     */
+    public function uuidPath(string $uuid): ?string
+    {
+        if (!$this->initialized || !$this->uuid_index || !PageIdentity::isValid($uuid)) {
+            return null;
+        }
+
+        $path = $this->uuids[strtolower($uuid)] ?? null;
+        if ($path === null || PageIdentity::read($path) !== strtolower($uuid)) {
+            return null;
+        }
+
+        return $path;
+    }
+
+    /**
+     * Record a page folder's id while indexing. When two folders hold the
+     * same id, the one PageIdentity::keeper() picks is kept.
+     *
+     * @param string $uuid
+     * @param string $path
+     * @return void
+     */
+    protected function registerUuid(string $uuid, string $path): void
+    {
+        $existing = $this->uuids[$uuid] ?? null;
+        if ($existing === null || $existing === $path) {
+            $this->uuids[$uuid] = $path;
+
+            return;
+        }
+
+        $keeper = PageIdentity::keeper([$existing, $path]);
+        $this->uuids[$uuid] = $keeper;
+
+        /** @var Debugger $debugger */
+        $debugger = $this->grav['debugger'];
+        $debugger->addMessage(sprintf('Page id %s is held by both %s and %s; %s keeps it', $uuid, $existing, $path, $keeper), 'debug');
+    }
+
+    /**
      * Check site based routes.
      *
      * @param string $route
@@ -1364,8 +1493,9 @@ class Pages
         if ($page) {
             $routable = $page->routable();
             if ($redirect) {
-                if ($page->redirect()) {
-                    // Follow a redirect page.
+                if ($page->redirect() && $page->published()) {
+                    // Follow a redirect page. It does not need to be routable (a folder that
+                    // only forwards), but it has to be published, like any page that is found.
                     $this->grav->redirectLangSafe($page->redirect());
                 }
 
@@ -1411,7 +1541,11 @@ class Pages
                     /** @var string $found */
                     $found = preg_replace($pattern, (string) $replace, $source_url);
                     if ($found && $found !== $source_url) {
-                        $this->grav->redirectLangSafe($found);
+                        // Keep the configured destination after applying the request path.
+                        $found = $this->filterSiteRedirect((string) $replace, $found);
+                        if ($found !== null && $found !== $source_url) {
+                            $this->grav->redirectLangSafe($found);
+                        }
                     }
                 } catch (ErrorException $e) {
                     $this->grav['log']->error('site.redirects: ' . $pattern . '-> ' . $e->getMessage());
@@ -1420,6 +1554,32 @@ class Pages
         }
 
         return $page;
+    }
+
+    /**
+     * Keep the result of a `site.redirects` rule on the host the rule was written for.
+     *
+     * @param string $replace Redirect target as written in the configuration.
+     * @param string $found Redirect target after the request URL has been applied to it.
+     * @return string|null Redirect target, or null if the rule should not be followed for this request.
+     */
+    protected function filterSiteRedirect(string $replace, string $found): ?string
+    {
+        if (!Uri::isExternal($replace)) {
+            return '/' . ltrim($found, '/\\');
+        }
+
+        // Everything in front of the path: scheme, user info, host and port.
+        $regex = '{^(?:[a-z][a-z0-9+.-]*:)?(?://)?[^/?#]*}i';
+        preg_match($regex, $replace, $expected);
+        preg_match($regex, $found, $actual);
+
+        // A rule which builds that part from its own captures has asked for it.
+        if (strpbrk($expected[0], '$\\') !== false) {
+            return $found;
+        }
+
+        return $actual[0] === $expected[0] ? $found : null;
     }
 
     /**
@@ -1452,6 +1612,16 @@ class Pages
     {
         if ($this->blueprints === null) {
             $this->blueprints = new Blueprints(self::getTypes());
+        }
+
+        // The type is content: a page names it in its `template` header. It is
+        // looked up among the page types, but Blueprint::getFiles() also takes a
+        // stream URI or the path of an existing file as the blueprint itself,
+        // which would let a file uploaded as page media define the page's fields.
+        // A URI of any other scheme must not reach is_file() either: PHP's own
+        // wrappers (ftp://) answer it by connecting to the host it names.
+        if (str_contains((string) $type, '://') || $this->grav['locator']->isStream($type) || is_file((string) $type)) {
+            $type = 'default';
         }
 
         try {
@@ -1776,20 +1946,32 @@ class Pages
     /**
      * Get template types based on page type (standard or modular)
      *
+     * In classic admin the list honours its hide_page_types / hide_modular_page_types settings
+     * and keeps the edited page's own template.
+     *
      * @param string|null $type
+     * @param PageInterface|null $page
      * @return array
      */
-    public static function pageTypes($type = null)
+    public static function pageTypes($type = null, $page = null)
     {
-        if (null === $type && isset(Grav::instance()['admin'])) {
-            /** @var Admin $admin */
-            $admin = Grav::instance()['admin'];
+        $grav = Grav::instance();
+        $admin = $grav['admin'] ?? null;
 
+        if (null === $type && $admin) {
             /** @var PageInterface|null $page */
-            $page = $admin->page();
+            $page = $page ?? $admin->page();
 
             $type = $page && $page->isModule() ? 'modular' : 'standard';
         }
+
+        if (($type === 'standard' || $type === 'modular')
+            && $admin instanceof \Grav\Plugin\Admin\Admin
+            && is_callable(['Grav\Plugin\AdminPlugin', 'pageTemplateTypes'])
+        ) {
+            return \Grav\Plugin\AdminPlugin::pageTemplateTypes($page, $type === 'modular');
+        }
+
         return match ($type) {
             'standard' => static::types(),
             'modular' => static::modularTypes(),
@@ -1836,6 +2018,19 @@ class Pages
         $rawRoutes = false;
 
         return self::getParents($rawRoutes);
+    }
+
+    /**
+     * Check that a route set in a page header (`routes.default`) is a path on this site: an empty route, or one that
+     * starts with a single slash. Anything else (`javascript:...`, `//host`, `/\host`) is read by a browser as a URL
+     * of its own once it is used as the target of a link.
+     *
+     * @param string $route
+     * @return bool
+     */
+    public static function isLocalRoute(string $route): bool
+    {
+        return $route === '' || preg_match('#^/(?![/\\\\])(?!.*[\x00-\x1f])#s', $route) === 1;
     }
 
     /**
@@ -1967,12 +2162,16 @@ class Pages
         /** @var Language $language */
         $language = $this->grav['language'];
 
-        $this->pages_cache_id = 'pages-' . md5($collection->getCacheChecksum() . $language->getActive() . $config->checksum());
+        // Admin scope shares the Flex index cache with the site, but pages built there must never be the ones
+        // the site loads (see setPagesCacheId()).
+        $this->pages_cache_id = 'pages-' . md5($collection->getCacheChecksum() . $language->getActive() . $config->checksum() . (Utils::isAdminPlugin() ? 'admin' : ''));
 
         $cached = $cache->get($this->pages_cache_id);
 
-        if ($cached && $this->getVersion() === $cached[0]) {
+        // An index cached while page ids were off has no ids to give.
+        if ($cached && $this->getVersion() === $cached[0] && (!$this->uuid_index || is_array($cached[6] ?? null))) {
             [, $this->index, $this->routes, $this->children, $taxonomy_map, $this->sort] = $cached;
+            $this->uuids = $this->uuid_index ? $cached[6] : [];
 
             /** @var Taxonomy $taxonomy */
             $taxonomy = $this->grav['taxonomy'];
@@ -1984,6 +2183,9 @@ class Pages
         /** @var Debugger $debugger */
         $debugger = $this->grav['debugger'];
         $debugger->addMessage('Page cache missed, rebuilding Flex Pages..');
+
+        // Pages waiting for a publishing date shorten the cache lifetime while they are built.
+        $lifetime = $this->grav['cache']->getLifetime();
 
         $root = $collection->getRoot();
         $root_path = $root->path();
@@ -2001,7 +2203,10 @@ class Pages
         foreach ($collection as $page) {
             $path = $page->path();
             if (null === $path) {
-                throw new RuntimeException('Internal error');
+                // A folder the page storage cannot address has no path: leave that page out instead of failing
+                // the page tree for every request.
+                $this->grav['log']->warning(sprintf('Flex page %s has no path, skipped', $page->rawRoute()));
+                continue;
             }
 
             if ($page instanceof FlexTranslateInterface) {
@@ -2039,6 +2244,15 @@ class Pages
             $this->routes[$route] = $path;
             $this->instances[$path] = $page;
             $this->index[$path] = $page->getFlexKey();
+            if ($this->uuid_index) {
+                // Flex page storage reads the id while it lists the folder.
+                // An index listed before ids were on has no `uuid`, so read it.
+                $meta = $page->getMetaData();
+                $uuid = array_key_exists('uuid', $meta) ? $meta['uuid'] : PageIdentity::read($path);
+                if (is_string($uuid) && $uuid !== '') {
+                    $this->registerUuid($uuid, $path);
+                }
+            }
             // FIXME: ... better...
             $this->children[$parent][$path] = ['slug' => $page->slug()];
             if (!isset($this->children[$path])) {
@@ -2068,8 +2282,16 @@ class Pages
             $taxonomy = $this->grav['taxonomy'];
             $taxonomy_map = $taxonomy->taxonomy();
 
+            // Expire the cached taxonomy and lists when the next page is published or unpublished.
+            $ttl = null;
+            $next = $this->grav['cache']->getLifetime();
+            if ($next < $lifetime) {
+                $configured = (int)$directory->getConfig('object.cache.index.lifetime', 60);
+                $ttl = $configured > 0 ? min($configured, $next) : $next;
+            }
+
             // save pages, routes, taxonomy, and sort to cache
-            $cache->set($this->pages_cache_id, [$this->getVersion(), $this->index, $this->routes, $this->children, $taxonomy_map, $this->sort]);
+            $cache->set($this->pages_cache_id, [$this->getVersion(), $this->index, $this->routes, $this->children, $taxonomy_map, $this->sort, $this->uuid_index ? $this->uuids : null], $ttl);
         }
     }
 
@@ -2163,8 +2385,13 @@ class Pages
      */
     protected function loadCachedPages(Cache $cache, array $pages_dirs): bool
     {
-        $cached = $cache->fetch($this->pages_cache_id);
+        $cached = $this->isIndexShared() ? $cache->fetchShared($this->pages_cache_id) : $cache->fetch($this->pages_cache_id);
         if (!$cached || $this->getVersion() !== $cached[0]) {
+            return false;
+        }
+
+        // An index cached while page ids were off has no ids to give.
+        if ($this->uuid_index && !is_array($cached[7] ?? null)) {
             return false;
         }
 
@@ -2178,6 +2405,7 @@ class Pages
 
         $this->index_store = $store;
         [, $this->index, $this->routes, $this->children, $taxonomy_map, $this->sort] = $cached;
+        $this->uuids = $this->uuid_index ? $cached[7] : [];
 
         /** @var Taxonomy $taxonomy */
         $taxonomy = $this->grav['taxonomy'];
@@ -2203,7 +2431,15 @@ class Pages
     }
 
     /**
-     * Set the pages cache id from the pages hash, the change stamp, the configuration and the language.
+     * Frontmatter Twig may put request-specific values into the page index.
+     */
+    protected function isIndexShared(): bool
+    {
+        return $this->grav['config']->get('system.pages.frontmatter.process_twig') !== true;
+    }
+
+    /**
+     * Set the pages cache id from the pages hash, the change stamp, the configuration, the language and the scope.
      *
      * @param array $pages_dirs
      * @param string|int $hash
@@ -2215,7 +2451,10 @@ class Pages
         $language = $this->grav['language'];
 
         $this->simple_pages_hash = json_encode($pages_dirs) . $hash . $this->getChangeStamp() . $this->grav['config']->checksum();
-        $this->pages_cache_id = md5($this->simple_pages_hash . $language->getActive());
+
+        // Page::header() builds a page differently in admin scope: frontmatter.yaml is not merged and
+        // frontmatter Twig is not processed. Pages built there must never be the ones the site loads.
+        $this->pages_cache_id = md5($this->simple_pages_hash . $language->getActive() . (Utils::isAdminPlugin() ? 'admin' : ''));
     }
 
     protected function getPagesPaths(): array
@@ -2248,6 +2487,7 @@ class Pages
         $this->children_lazy = false;
         $this->sort_lazy = false;
         $this->sort = [];
+        $this->uuids = [];
 
         /** @var Taxonomy $taxonomy */
         $taxonomy = $this->grav['taxonomy'];
@@ -2303,7 +2543,7 @@ class Pages
             if ($state_file && $this->writeScanFile($state_file, ['hash' => $hash, 'paths' => $this->scan_paths])) {
                 $interval = (int)$config->get('system.cache.check.interval', 0);
                 if ($interval > 0) {
-                    $this->grav['cache']->save($this->getPagesHashKey($pages_dirs, $method), $hash, $interval);
+                    $this->grav['cache']->saveShared($this->getPagesHashKey($pages_dirs, $method), $hash, $interval);
                 }
 
                 $this->setPagesCacheId($pages_dirs, $hash);
@@ -2351,11 +2591,16 @@ class Pages
                 $this->index_store = null;
             }
 
-            // save pages, routes, taxonomy, and sort to cache
+            // Save pages, routes, taxonomy, sort and UUIDs to the selected cache.
             if ($lazy) {
-                $cache->save($this->pages_cache_id, [$this->getVersion(), $index, [], [], [], [], true]);
+                $cached = [$this->getVersion(), $index, [], [], [], [], true, $this->uuid_index ? $this->uuids : null];
             } else {
-                $cache->save($this->pages_cache_id, [$this->getVersion(), $index, $this->routes, $this->children, $taxonomy->taxonomy(), $this->sort, false]);
+                $cached = [$this->getVersion(), $index, $this->routes, $this->children, $taxonomy->taxonomy(), $this->sort, false, $this->uuid_index ? $this->uuids : null];
+            }
+            if ($this->isIndexShared()) {
+                $cache->saveShared($this->pages_cache_id, $cached);
+            } else {
+                $cache->save($this->pages_cache_id, $cached);
             }
         }
     }
@@ -2392,6 +2637,7 @@ class Pages
                         'modified' => $child->modified(),
                         'publish_date' => $child->publishDate(),
                         'folder' => $child->folder(),
+                        'template' => $child->template(),
                     ];
                 }
             }
@@ -2429,6 +2675,12 @@ class Pages
             return false;
         }
 
+        // The per-page store is shared by every host, but rendered frontmatter
+        // Twig can depend on the host (uri.base, absolute url()).
+        if (!$this->isIndexShared()) {
+            return false;
+        }
+
         $setting = $this->grav['config']->get('system.pages.lazy_index', 'auto');
         if ($setting === 'auto') {
             return $pageCount === null || $pageCount >= static::LAZY_INDEX_AUTO_PAGES;
@@ -2462,7 +2714,8 @@ class Pages
 
         // Stable name per page dirs + language; content changes are detected via
         // the cache id stored inside the file, so the file gets rewritten in place.
-        $name = 'index-' . md5(json_encode($pagesDirs) . (string)$this->active_lang);
+        // Admin scope keeps its own file, or the two scopes would rewrite each other's index.
+        $name = 'index-' . md5(json_encode($pagesDirs) . (string)$this->active_lang . (Utils::isAdminPlugin() ? 'admin' : ''));
 
         return PageIndexStore::open($dir, $name);
     }
@@ -2574,6 +2827,14 @@ class Pages
         foreach ($this->listFolder($directory, $folder_time, $reused) as $filename => $type) {
             $filename = (string)$filename;
 
+            // The page id file is never a page file or media. With ids on, record the id.
+            if ($filename === PageIdentity::FILE) {
+                if ($this->uuid_index && $parent && $type === 'f' && ($uuid = PageIdentity::read($directory)) !== null) {
+                    $this->registerUuid($uuid, $directory);
+                }
+                continue;
+            }
+
             // Ignore all hidden files if set.
             if ($this->ignore_hidden && $filename && str_starts_with($filename, '.')) {
                 continue;
@@ -2624,6 +2885,16 @@ class Pages
                         $page_extension = $ext;
                     }
                 }
+            }
+        }
+
+        // Under a parent that is unpublished and cascades (`cascade_unpublish`), or one already unpublished
+        // by such an ancestor, this page is unpublished too. Set before init() so onPageProcessed sees it.
+        if ($parent instanceof Page) {
+            $unpublishedBy = $parent->unpublishedBy()
+                ?? (!$parent->published() && $parent->cascadesUnpublish() ? $parent->rawRoute() : null);
+            if (null !== $unpublishedBy) {
+                $page->unpublishedBy($unpublishedBy);
             }
         }
 
@@ -2682,12 +2953,18 @@ class Pages
 
         // Override the modified time if modular
         if ($page->template() === 'modular') {
-            foreach ($page->collection() as $child) {
-                $modified = $child->modified();
+            try {
+                foreach ($page->collection() as $child) {
+                    $modified = $child->modified();
 
-                if ($modified > $last_modified) {
-                    $last_modified = $modified;
+                    if ($modified > $last_modified) {
+                        $last_modified = $modified;
+                    }
                 }
+            } catch (Throwable $e) {
+                // The collection is set in the page header and is only read here for the modified time.
+                // One that cannot be evaluated is an error of that page, not a reason to stop indexing the site.
+                $this->grav['log']->error(sprintf('Skipping the collection of modular page %s: %s', $page->path(), $e->getMessage()));
             }
         }
 
@@ -2711,6 +2988,8 @@ class Pages
 
         // Get the home route
         $home = self::resetHomeRoute();
+        // The claim each route is held with, and the pages whose route starts from a `routes.default` header.
+        $claims = $defaults = [];
         // Build routes and taxonomy map.
         /** @var PageInterface|string|bool $page */
         foreach ($this->index as $path => $page) {
@@ -2732,40 +3011,31 @@ class Pages
 
             $route = $page->route();
             $raw_route = $page->rawRoute();
+            // Only a page that can be visited holds its routes against the `routes` headers of other pages.
+            $routable = $page->routable();
 
             // add regular route
             if ($route) {
-                if (isset($this->routes[$route]) && $this->routes[$route] !== $page_path) {
-                    $this->grav['debugger']->addMessage("Route '{$route}' already exists: {$this->routes[$route]}, overwriting with {$page_path}");
-                }
-                $this->routes[$route] = $page_path;
+                $claim = $routable && !$this->hasDefaultRoute($page, $defaults) ? self::ROUTE_CLAIM_PAGE : self::ROUTE_CLAIM_HEADER;
+                $this->addRoute($route, $page_path, $claim, 'Route', $claims);
             }
 
             // add raw route
             if ($raw_route) {
-                if (isset($this->routes[$raw_route]) && $this->routes[$route] !== $page_path) {
-                    $this->grav['debugger']->addMessage("Raw Route '{$raw_route}' already exists: {$this->routes[$raw_route]}, overwriting with {$page_path}");
-                }
-                $this->routes[$raw_route] = $page_path;
+                $this->addRoute($raw_route, $page_path, $routable ? self::ROUTE_CLAIM_PAGE : self::ROUTE_CLAIM_HEADER, 'Raw Route', $claims);
             }
 
             // add canonical route
             $route_canonical = $page->routeCanonical();
             if ($route_canonical) {
-                if (isset($this->routes[$route_canonical]) && $this->routes[$route_canonical] !== $page_path) {
-                    $this->grav['debugger']->addMessage("Canonical Route '{$route_canonical}' already exists: {$this->routes[$route_canonical]}, overwriting with {$page_path}");
-                }
-                $this->routes[$route_canonical] = $page_path;
+                $this->addRoute($route_canonical, $page_path, self::ROUTE_CLAIM_HEADER, 'Canonical Route', $claims);
             }
 
             // add aliases to routes list if they are provided
             $route_aliases = $page->routeAliases();
             if ($route_aliases) {
                 foreach ($route_aliases as $alias) {
-                    if (isset($this->routes[$alias]) && $this->routes[$alias] !== $page_path) {
-                        $this->grav['debugger']->addMessage("Alias Route '{$alias}' already exists: {$this->routes[$alias]}, overwriting with {$page_path}");
-                    }
-                    $this->routes[$alias] = $page_path;
+                    $this->addRoute($alias, $page_path, self::ROUTE_CLAIM_HEADER, 'Alias Route', $claims);
                 }
             }
         }
@@ -2779,6 +3049,59 @@ class Pages
                 $home->route('/');
             }
         }
+    }
+
+    /**
+     * Give a route to a page, unless another page holds it with a stronger claim.
+     *
+     * A routable page claims the routes it has by its place in the page tree: the route made of its folders and
+     * the one made of its slugs and the slugs of its parents. `routes.default`, `routes.canonical` and
+     * `routes.aliases` are weaker: anyone who can edit a single page can write any route there, so they only get
+     * routes which no page has by its place in the page tree. Between equal claims the page indexed last has the
+     * route, as before.
+     *
+     * @param string $route
+     * @param string $page_path
+     * @param int $claim One of the ROUTE_CLAIM_* constants.
+     * @param string $type Name of the route type for the debugger.
+     * @param array<string,int> $claims Claim of the page holding each route.
+     * @internal
+     */
+    protected function addRoute($route, string $page_path, int $claim, string $type, array &$claims): void
+    {
+        $current = $this->routes[$route] ?? null;
+        if (null !== $current && $current !== $page_path) {
+            if ($claim < ($claims[$route] ?? 0)) {
+                $this->grav['debugger']->addMessage("{$type} '{$route}' already exists: {$current}, not overwriting with {$page_path}");
+
+                return;
+            }
+            $this->grav['debugger']->addMessage("{$type} '{$route}' already exists: {$current}, overwriting with {$page_path}");
+        }
+
+        $this->routes[$route] = $page_path;
+        $claims[$route] = max($claim, $claims[$route] ?? 0);
+    }
+
+    /**
+     * Whether the route of a page starts from a `routes.default` header, its own or the one of a parent page.
+     *
+     * @param PageInterface $page
+     * @param array<string,bool> $known Answers for the pages already looked at, by page path.
+     * @return bool
+     * @internal
+     */
+    protected function hasDefaultRoute(PageInterface $page, array &$known): bool
+    {
+        $path = (string)$page->path();
+        if (!isset($known[$path])) {
+            $routes = (array)($page->header()->routes ?? null);
+            $parent = $page->parent();
+
+            $known[$path] = is_string($routes['default'] ?? null) || ($parent && !$parent->root() && $this->hasDefaultRoute($parent, $known));
+        }
+
+        return $known[$path];
     }
 
     /**
@@ -2876,7 +3199,8 @@ class Pages
                         }
                         $header_value = $child_header->get($header_query);
                         if (is_array($header_value)) {
-                            $list[$key] = implode(',', $header_value);
+                            // Only the scalar values of a list can be sorted by: a nested list or map has no text.
+                            $list[$key] = implode(',', array_filter($header_value, 'is_scalar'));
                         } elseif ($header_value) {
                             $list[$key] = $header_value;
                         } else {
@@ -2904,6 +3228,7 @@ class Pages
                 $col = Collator::create($locale);
                 if ($col) {
                     $col->setAttribute(Collator::NUMERIC_COLLATION, Collator::ON);
+                    $collator_flags = $sort_flags;
                     if (($sort_flags & SORT_NATURAL) === SORT_NATURAL) {
                         $list = preg_replace_callback('~([0-9]+)\.~', static fn($number) => sprintf('%032d.', $number[0]), $list);
                         if (!is_array($list)) {
@@ -2912,13 +3237,20 @@ class Pages
 
                         $list_vals = array_values($list);
                         if (is_numeric(array_shift($list_vals))) {
-                            $sort_flags = Collator::SORT_REGULAR;
+                            $collator_flags = Collator::SORT_REGULAR;
                         } else {
-                            $sort_flags = Collator::SORT_STRING;
+                            $collator_flags = Collator::SORT_STRING;
                         }
                     }
 
-                    $col->asort($list, $sort_flags);
+                    try {
+                        $sorted = $col->asort($list, $collator_flags);
+                    } catch (\IntlException) {
+                        $sorted = false;
+                    }
+                    if (!$sorted) {
+                        asort($list, $sort_flags);
+                    }
                 } else {
                     asort($list, $sort_flags);
                 }
@@ -2997,7 +3329,7 @@ class Pages
         $cache = $this->grav['cache'];
         $cacheKey = $this->getPagesHashKey($pagesDirs, $method);
         if ($interval > 0) {
-            $cached = $cache->fetch($cacheKey);
+            $cached = $cache->fetchShared($cacheKey);
             if ($cached !== false) {
                 return $cached;
             }
@@ -3036,7 +3368,7 @@ class Pages
             }
 
             if ($interval > 0) {
-                $cache->save($cacheKey, $hash, $interval);
+                $cache->saveShared($cacheKey, $hash, $interval);
             }
         } finally {
             $this->releaseLock($lock);

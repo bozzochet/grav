@@ -19,10 +19,11 @@ use RocketTheme\Toolbox\ResourceLocator\UniformResourceLocator;
 use Symfony\Component\Process\PhpExecutableFinder;
 use Symfony\Component\Process\Process;
 use RocketTheme\Toolbox\File\YamlFile;
-use Symfony\Component\Yaml\Yaml;
+use Monolog\Level;
 use Monolog\Logger;
 use Monolog\Handler\FingersCrossedHandler;
-use Monolog\Handler\StreamHandler;
+use Grav\Common\Log\LogRotator;
+use Grav\Common\Log\RotatingStreamHandler;
 use function is_callable;
 use function is_string;
 
@@ -215,6 +216,8 @@ class Scheduler
             $grav['backups']->init();
         }
 
+        LogRotator::registerJob($this);
+
         // Trigger event to load system jobs (cache-purge, cache-clear, backups, etc.)
         $grav->fireEvent('onSchedulerInitialized', new \RocketTheme\Toolbox\Event\Event(['scheduler' => $this]));
     }
@@ -232,7 +235,9 @@ class Scheduler
         $background = [];
         $foreground = [];
         foreach ($this->jobs as $job) {
-            if ($all || $job->getEnabled()) {
+            // A job whose when() condition is false is off for now: leave it out of the run, or
+            // it is recorded as a failed run every time it comes due.
+            if ($all || ($job->getEnabled() && $job->passesWhen())) {
                 if ($job->runInBackground()) {
                     $background[] = $job;
                 } else {
@@ -506,6 +511,12 @@ class Scheduler
      */
     private function shouldRun(Job $job, DateTime $runTime, string $mode, array $states): bool
     {
+        // A run started by hand on a host where this job can't start is skipped, not recorded
+        // as failed: the job may run fine from cron, whose PHP often allows proc_open.
+        if ($this->runTrigger === 'manual' && !static::canRun($job)) {
+            return false;
+        }
+
         if ($mode === self::RUN_ALL) {
             return true;
         }
@@ -533,6 +544,11 @@ class Scheduler
      */
     public function isOverdue(Job $job, ?DateTime $runTime = null, ?array $states = null): bool
     {
+        // A job its when() condition keeps off is never late.
+        if (!$job->passesWhen()) {
+            return false;
+        }
+
         $expression = $job->getCronExpression();
         if (!$expression) {
             return false;
@@ -859,8 +875,38 @@ class Scheduler
             }
         }
 
-        $saved_states = $this->getJobStates();
-        $saved_states->save(array_merge($saved_states->content(), $new_states));
+        $this->mergeJobStates($new_states);
+    }
+
+    /**
+     * Write job states into status.yaml, keeping the entries of every other job.
+     *
+     * A run reads status.yaml when it starts and saves when it ends. When one run takes longer
+     * than a minute, the next cron run starts before it saves, and merging into the copy read at
+     * the start dropped whatever the longer run had saved in between: an hourly job that ran at
+     * :00 was recorded as never having run. The file is re-read under a lock, so each run only
+     * replaces the entries of the jobs it ran.
+     *
+     * @param array<string,array> $states Job states keyed by job id
+     * @return void
+     */
+    private function mergeJobStates(array $states): void
+    {
+        $lock = @fopen($this->status_path . '/status.lock', 'c');
+        if ($lock) {
+            flock($lock, LOCK_EX);
+        }
+
+        try {
+            $file = $this->getJobStates();
+            $file->load();
+            $file->save(array_merge((array) $file->content(), $states));
+        } finally {
+            if ($lock) {
+                flock($lock, LOCK_UN);
+                fclose($lock);
+            }
+        }
     }
 
     /**
@@ -874,6 +920,19 @@ class Scheduler
     public static function isProcessAvailable(): bool
     {
         return function_exists('proc_open');
+    }
+
+    /**
+     * Whether this job can run in the current PHP process. A job that calls a PHP function,
+     * such as a backup or a cache purge, runs inside the request and always can. A command
+     * job needs proc_open.
+     *
+     * @param Job $job
+     * @return bool
+     */
+    public static function canRun(Job $job): bool
+    {
+        return is_callable($job->getCommand()) || static::isProcessAvailable();
     }
 
     /**
@@ -1068,10 +1127,10 @@ class Scheduler
         
         // Single scheduler log file. Debug lines are held back until something at INFO or
         // above is logged, so a run where nothing was due writes nothing, while a run that
-        // did work still gets its debug context. Cron fires every minute and nothing rotates
-        // this file (#4355).
+        // did work still gets its debug context. Cron fires every minute, so the file
+        // rotates by size like grav.log (#4355).
         $logFile = $locator->findResource('log://scheduler.log', true, true);
-        $this->logger->pushHandler(new FingersCrossedHandler(new StreamHandler($logFile, Logger::DEBUG), Logger::INFO, 0, true, false));
+        $this->logger->pushHandler(new FingersCrossedHandler(new RotatingStreamHandler($logFile, Level::Debug), Level::Info, 0, true, false));
     }
     
     /**
@@ -1410,33 +1469,18 @@ class Scheduler
      */
     protected function saveJobState(Job $job): void
     {
-        $grav = Grav::instance();
-        $locator = $grav['locator'];
-        $statusFile = $locator->findResource('user-data://scheduler/status.yaml', true, true);
-        
-        $status = [];
-        if (file_exists($statusFile)) {
-            $status = Yaml::parseFile($statusFile) ?: [];
-        }
-        
-        // Update job status
-        $status[$job->getId()] = [
+        $state = [
             'state' => $job->isSuccessful() ? 'success' : 'failure',
             'last-run' => time(),
             'trigger' => $this->runTrigger,
         ];
-        
+
         // Add error if job failed
         if (!$job->isSuccessful()) {
-            $output = $job->getOutput();
-            if ($output) {
-                $status[$job->getId()]['error'] = $output;
-            } else {
-                $status[$job->getId()]['error'] = null;
-            }
+            $state['error'] = $job->getOutput() ?: null;
         }
-        
-        file_put_contents($statusFile, Yaml::dump($status));
+
+        $this->mergeJobStates([$job->getId() => $state]);
     }
     
     /**

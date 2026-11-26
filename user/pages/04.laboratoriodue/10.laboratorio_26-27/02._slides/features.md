@@ -68,14 +68,14 @@ features:
         header: 'Elettronica Digitale'
         text: null
         url: laboratorio_26-27/_slides/ElettronicaDigitale.pdf
-visible: false
----
-<!---
     -
         icon: 'fa fa-file-pdf-o'
         header: 'FPGA + Esperienza 4'
         text: null
-        url: laboratorio_25-26/_slides/FPGA.pdf
+        url: laboratorio_26-27/_slides/FPGA.pdf
+visible: false
+---
+<!---
     -
         icon: 'fa fa-file-pdf-o'
         header: 'Analisi segnali'

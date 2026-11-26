@@ -119,6 +119,38 @@ class GlobalMedia extends AbstractMedia
     }
 
     /**
+     * Whether a stream URI points inside one of the media folders in
+     * `security.media.allowed_roots`, whether or not the file is there.
+     *
+     * A file that does not exist is judged by the closest folder that does,
+     * so the answer depends only on where the URI points, never on whether
+     * the file exists. Use this where page content gets a URL for a stream
+     * URI (`url()`), where a missing file still has an answer.
+     *
+     * @param string $uri
+     * @return bool
+     */
+    public static function isMediaUri(string $uri): bool
+    {
+        /** @var UniformResourceLocator $locator */
+        $locator = Grav::instance()['locator'];
+        if (!$locator->isStream($uri)) {
+            return false;
+        }
+
+        $path = $locator->findResource($uri) ?: $locator->findResource($uri, true, true);
+        while (is_string($path) && !file_exists($path)) {
+            $parent = dirname($path);
+            if ($parent === $path) {
+                return false;
+            }
+            $path = $parent;
+        }
+
+        return is_string($path) && static::isMediaPath($path);
+    }
+
+    /**
      * Whether an existing file or folder lies inside one of the media folders
      * in `security.media.allowed_roots`.
      *
@@ -191,7 +223,7 @@ class GlobalMedia extends AbstractMedia
             }
 
             // Add original sized image as alternative.
-            $medium->addAlternative($scale, $altMedium['file']);
+            $medium->addAlternative($scale, $altMedium);
 
             // Locate or generate smaller retina images.
             for ($i = $scale-1; $i > 1; $i--) {
@@ -199,14 +231,18 @@ class GlobalMedia extends AbstractMedia
 
                 if (file_exists($altFilename)) {
                     $scaled = MediumFactory::fromFile($altFilename);
-                } else {
+                } elseif ($i <= static::MAX_GENERATED_RETINA_SCALE) {
                     $scaled = MediumFactory::scaledFromMedium($altMedium, $scale, $i)['file'];
+                } else {
+                    $scaled = null;
                 }
 
                 if ($scaled) {
                     $medium->addAlternative($i, $scaled);
                 }
             }
+        } else {
+            $this->addRetinaFiles($medium, $path, $basename, (string) $ext);
         }
 
         $meta = "{$path}/{$basename}.{$ext}.yaml";
@@ -226,5 +262,58 @@ class GlobalMedia extends AbstractMedia
         $this->add($stream, $medium);
 
         return $medium;
+    }
+
+    /**
+     * Give a base image the `@Nx` files beside it as alternatives, as page
+     * media does, so `media://photo.jpg` gets the same srcset as `photo.jpg`
+     * in a page folder (admin2#222). Missing steps below the largest file are
+     * rendered only up to MAX_GENERATED_RETINA_SCALE.
+     *
+     * @param MediaObjectInterface $medium
+     * @param string $path
+     * @param string $basename
+     * @param string $ext
+     * @return void
+     */
+    protected function addRetinaFiles(MediaObjectInterface $medium, string $path, string $basename, string $ext): void
+    {
+        if ($ext === '' || $medium->get('type') !== 'image') {
+            return;
+        }
+
+        $files = [];
+        for ($i = static::MAX_RETINA_SCALE; $i > 1; $i--) {
+            $altFilename = "{$path}/{$basename}@{$i}x.{$ext}";
+            if (is_file($altFilename) && static::isMediaPath($altFilename)) {
+                $files[$i] = $altFilename;
+            }
+        }
+        if (!$files) {
+            return;
+        }
+
+        $max = max(array_keys($files));
+        $maxMedium = MediumFactory::fromFile($files[$max]);
+        if (null === $maxMedium) {
+            return;
+        }
+
+        // Smallest first, the same srcset order as page media.
+        for ($i = 2; $i <= $max; $i++) {
+            if ($i === $max) {
+                $scaled = $maxMedium;
+            } elseif (isset($files[$i])) {
+                $scaled = MediumFactory::fromFile($files[$i]);
+            } elseif ($i <= static::MAX_GENERATED_RETINA_SCALE) {
+                $scaled = MediumFactory::scaledFromMedium($maxMedium, $max, $i)['file'];
+            } else {
+                $scaled = null;
+            }
+
+            if ($scaled) {
+                $medium->addAlternative($i, $scaled);
+            }
+        }
     }
 }

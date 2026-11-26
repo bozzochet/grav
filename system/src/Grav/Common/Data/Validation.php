@@ -182,14 +182,39 @@ class Validation
                     $messages[$name][] = $language->translate(['GRAV.FORM.XSS_ISSUES', $language->translate($name)], null, true);
                 }
             } elseif (is_array($value)) {
-                $violations = Security::detectXssFromArray($value, "{$name}.", $options);
-                if ($violations) {
+                if (static::arrayHasXss($value, $options)) {
                     $messages[$name][] = $language->translate(['GRAV.FORM.XSS_ISSUES', $language->translate($name)], null, true);
                 }
             }
         }
 
         return $messages;
+    }
+
+    /**
+     * Tells if Security::detectXss() flags any value of the array, however deep.
+     *
+     * checkSafety() only needs a yes or no. Security::detectXssFromArray() answers with
+     * the key path of every flagged value, and with keys taken from the request that list
+     * costs key length times item count. This stops at the first hit and builds no paths.
+     *
+     * @param array $array
+     * @param array $options
+     * @return bool
+     */
+    protected static function arrayHasXss(array $array, array $options): bool
+    {
+        foreach ($array as $value) {
+            if (is_array($value)) {
+                if (static::arrayHasXss($value, $options)) {
+                    return true;
+                }
+            } elseif (Security::detectXss($value, $options)) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**
@@ -274,8 +299,16 @@ class Validation
             $value = trim($value);
         }
 
+        // PCRE refuses to run a /u pattern on a subject that is not valid UTF-8:
+        // preg_replace() returns null, not the string. Cast to '' it had length 0
+        // and no line break, so `max` and the single-line rule passed unchecked,
+        // while `required` looked at the raw, non-empty bytes and passed too.
+        // Such a value is not text: refuse it before anything is measured.
         $value = preg_replace("/\r\n|\r/um", "\n", $value);
-        $len = mb_strlen((string) $value);
+        if ($value === null) {
+            return false;
+        }
+        $len = mb_strlen($value);
 
         // `minlength`/`maxlength` are the field-level spelling of validate.min/max, and are
         // already emitted as the HTML attributes of the same name. Honour them server side too.
@@ -329,7 +362,11 @@ class Validation
             $value = trim($value);
         }
 
-        return preg_replace("/\r\n|\r/um", "\n", $value);
+        // Not a /u pattern: on bytes that are not valid UTF-8 it returns null, which
+        // emptied a value that validation had just accepted as filled in. Types
+        // without a type method (`tel`, `search`...) never go through typeText(),
+        // but they are all filtered here.
+        return str_replace(["\r\n", "\r"], "\n", $value);
     }
 
     /**
@@ -712,8 +749,11 @@ class Validation
             return null;
         }
 
+        // Bound the spread between the scales as well as the largest one. A positive
+        // exponent is a negative scale, and lifting it to the common scale appends
+        // that many zeros. Beyond the bound the caller uses the float comparison.
         $scale = max($v[1], $m[1], $s[1]);
-        if ($scale > 100) {
+        if ($scale > 100 || $scale - min($v[1], $m[1], $s[1]) > 100) {
             return null;
         }
 
@@ -775,7 +815,13 @@ class Validation
      */
     protected static function filterNumber(mixed $value, array $params, array $field)
     {
-        return (string)(int)$value !== (string)(float)$value ? (float)$value : (int)$value;
+        $float = (float)$value;
+        // Out of int range (or INF/NAN): an int cast would be wrong, and PHP 8.5 warns about it.
+        if (!is_finite($float) || $float >= PHP_INT_MAX || $float < PHP_INT_MIN) {
+            return $float;
+        }
+
+        return (string)(int)$value !== (string)$float ? $float : (int)$value;
     }
 
     /**
@@ -797,6 +843,10 @@ class Validation
             }
             if (is_int($value) || is_float($value)) {
                 return date($format, (int) Utils::date2timestamp($value));
+            }
+
+            if (!is_string($value) || strlen($value) > Utils::DATE_MAX_LENGTH) {
+                return '';
             }
 
             $converted = new DateTime($value);
@@ -859,6 +909,16 @@ class Validation
             $params['max'] = 320;
         }
 
+        // A list of addresses is only valid for a `multiple` field. Everywhere else the
+        // address is a single string, which is what the code reading it back expects
+        // (account look-ups by e-mail cast the stored value to string).
+        // One string is a list as well once it has a comma or whitespace inside it: that is
+        // how it is split below and by the code sending mail to it, and the value is stored
+        // as posted, not as normalized here.
+        if (empty($field['multiple']) && (is_array($value) || strpbrk(trim((string) $value), ", \t\n\r\v\f") !== false)) {
+            return false;
+        }
+
         $values = !is_array($value) ? explode(',', (string) preg_replace('/\s+/', '', (string) $value)) : $value;
 
         foreach ($values as $val) {
@@ -913,11 +973,11 @@ class Validation
             return true;
         }
 
-        if (!is_string($value)) {
+        if (!is_string($value) || strlen($value) > Utils::DATE_MAX_LENGTH) {
             return false;
         }
         if (!isset($params['format'])) {
-            return false !== strtotime($value);
+            return false !== Utils::strtotime($value);
         }
 
         $dateFromFormat = DateTime::createFromFormat($params['format'], $value);

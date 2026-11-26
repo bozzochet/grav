@@ -119,7 +119,7 @@ class FlexIndex extends ObjectIndex implements FlexIndexInterface
      */
     public function getKey()
     {
-        return $this->_key ?: $this->getFlexType() . '@@' . spl_object_hash($this);
+        return $this->_key ?: $this->getFlexType() . '@@' . spl_object_id($this);
     }
 
     /**
@@ -137,8 +137,7 @@ class FlexIndex extends ObjectIndex implements FlexIndexInterface
      */
     public function getFlexFeatures(): array
     {
-        /** @var array $implements */
-        $implements = class_implements($this->getFlexDirectory()->getCollectionClass());
+        $implements = class_implements($this->getFlexDirectory()->getCollectionClass()) ?: [];
 
         $list = [];
         foreach ($implements as $interface) {
@@ -555,7 +554,6 @@ class FlexIndex extends ObjectIndex implements FlexIndexInterface
      */
     protected function createFrom(array $entries, ?string $keyField = null)
     {
-        /** @phpstan-var static<T,C> $index */
         $index = new static($entries, $this->getFlexDirectory());
         $index->setKeyField($keyField ?? $this->_keyField);
 
@@ -786,8 +784,17 @@ class FlexIndex extends ObjectIndex implements FlexIndexInterface
 
         static::onChanges($index, $added, $updated, $removed);
 
-        $indexFile->save(['version' => static::VERSION, 'timestamp' => time(), 'count' => count($index), 'index' => $index]);
-        $indexFile->unlock();
+        try {
+            $indexFile->save(['version' => static::VERSION, 'timestamp' => time(), 'count' => count($index), 'index' => $index]);
+        } catch (RuntimeException $e) {
+            // The index file is only a cache of the storage: if it cannot be saved (for example a JSON index
+            // with a key which is not UTF-8), report it and keep using the index which was just built.
+            $e = new RuntimeException(sprintf('Index failed to save: %s', $e->getMessage()), $e->getCode(), $e);
+
+            static::onException($e);
+        } finally {
+            $indexFile->unlock();
+        }
 
         return $index;
     }
@@ -924,14 +931,20 @@ class FlexIndex extends ObjectIndex implements FlexIndexInterface
         return $type . $this->getFlexType();
     }
 
+    /**
+     * {@inheritDoc}
+     */
     public function findFirst(Closure $p)
     {
-        // TODO: Implement findFirst() method.
+        return $this->loadCollection($this->getEntries())->findFirst($p);
     }
 
+    /**
+     * {@inheritDoc}
+     */
     public function reduce(Closure $func, mixed $initial = null)
     {
-        // TODO: Implement reduce() method.
+        return $this->loadCollection($this->getEntries())->reduce($func, $initial);
     }
 
 }

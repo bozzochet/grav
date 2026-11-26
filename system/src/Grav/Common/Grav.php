@@ -14,8 +14,10 @@ use Grav\Common\Config\CompiledBase;
 use Grav\Common\Config\Config;
 use Grav\Common\Config\Setup;
 use Grav\Common\Helpers\Exif;
+use Grav\Common\Language\Language;
 use Grav\Common\Page\Interfaces\PageInterface;
 use Grav\Common\Page\Markdown\MarkdownOutput;
+use Grav\Common\Page\Medium\ImageFile;
 use Grav\Common\Page\Medium\ImageMedium;
 use Grav\Common\Page\Medium\Medium;
 use Grav\Common\Page\Pages;
@@ -55,6 +57,7 @@ use Grav\Framework\RequestHandler\RequestHandler;
 use Grav\Framework\Route\Route;
 use Grav\Framework\Session\Messages;
 use InvalidArgumentException;
+use RangeException;
 use RuntimeException;
 use Psr\Http\Message\ResponseInterface;
 use Psr\Http\Message\ServerRequestInterface;
@@ -187,6 +190,8 @@ class Grav extends Container
             /** @var ClassLoader|null $loader */
             $loader = self::$instance['loader'] ?? null;
             if ($loader) {
+                static::scopeApcuPrefix($loader);
+
                 // Load fix for Deferred Twig Extension
                 $loader->addPsr4('Phive\\Twig\\Extensions\\Deferred\\', LIB_DIR . 'Phive/Twig/Extensions/Deferred/', true);
             }
@@ -198,6 +203,33 @@ class Grav extends Container
         }
 
         return self::$instance;
+    }
+
+    /**
+     * Make the class loader's APCu cache keys unique to this install.
+     *
+     * Composer bakes one random APCu prefix into vendor/composer/autoload_real.php when the
+     * autoloader is dumped, so every site unpacked from the same release zip shares it. APCu
+     * memory is shared by every PHP-FPM pool of one master process, so without this a class
+     * that one site finds outside the classmap (for example an orphaned vendor file left by an
+     * upgrade) is cached under a key every other site on the server reads, and those sites
+     * then include the first site's file path.
+     *
+     * @param ClassLoader $loader
+     * @param string|null $root Install root, GRAV_ROOT by default.
+     * @return void
+     */
+    public static function scopeApcuPrefix(ClassLoader $loader, ?string $root = null): void
+    {
+        $prefix = $loader->getApcuPrefix();
+        if (null === $prefix) {
+            return;
+        }
+
+        $suffix = '-' . substr(md5($root ?? GRAV_ROOT), 0, 12);
+        if (!str_ends_with($prefix, $suffix)) {
+            $loader->setApcuPrefix($prefix . $suffix);
+        }
     }
 
     /**
@@ -627,6 +659,9 @@ class Grav extends Container
             // Clean route for redirect
             $route = preg_replace("#^\/[\\\/]+\/#", '/', $route);
 
+            // Classify the configured destination before removing its redirect code.
+            $external = $uri::isExternal($route);
+
             if (null === $code) {
                 // Check for redirect code in the route: e.g. /new/[301], /new[301]/route, /new[301].html, /new[301]?a=1&b=2 or /new[301].html?a=1
                 $regex = '/.*(\[(30[1-7])\])(.\w+|\/.*?)?([?#].*)?$/';
@@ -637,7 +672,7 @@ class Grav extends Container
                 }
             }
 
-            if ($uri::isExternal($route)) {
+            if ($external) {
                 $url = $route;
             } else {
                 $url = rtrim($uri->rootUrl(), '/') . '/';
@@ -920,6 +955,8 @@ class Grav extends Container
      */
     protected static function load(array $values)
     {
+        header_register_callback([Utils::class, 'enforcePrivateCacheControl']);
+
         $container = new static($values);
 
         $container['debugger'] = new Debugger();
@@ -976,23 +1013,29 @@ class Grav extends Container
         $pages = $this['pages'];
         $page = $pages->find($path_parts['dirname'], true);
 
+        // The lookup includes pages that are not routable, so media kept in a
+        // `routable: false` folder or a module is still served. Media of an
+        // unpublished page is not, any more than the page itself: a module goes
+        // with the page that includes it, and a page under an unpublished parent
+        // with `cascade_unpublish` reports itself unpublished. Nor is media of a
+        // page that has no file for the active language: the pages are indexed
+        // from the files that language reads, so the folder stands in for the
+        // page without its header. It reports itself published and has no
+        // `access` rules for a listener to check, whatever the page says in the
+        // languages it is written in.
+        for ($owner = $page; $owner instanceof PageInterface; $owner = $owner->isModule() ? $owner->parent() : null) {
+            if (!$owner->published() || $this->isUntranslated($owner)) {
+                $page = null;
+                break;
+            }
+        }
+
         $uri_extension = strtolower($uri->extension() ?? '');
         $fallback_types = $config->get('system.media.allowed_fallback_types');
         $supported_types = $config->get('media.types');
 
-        $parsed_url = parse_url(rawurldecode($uri->basename()));
-        if (isset($parsed_url['scheme']) && !preg_match('/^[a-zA-Z][a-zA-Z0-9+.-]*$/', $parsed_url['scheme'])) {
-            // getgrav/grav#3933: parse_url() misreads a basename that merely
-            // contains a literal ':' (e.g. a timestamp such as
-            // "2025-06-29T13:36:56.png") as a scheme:path split, because
-            // unlike RFC 3986 it allows a "scheme" to start with a digit.
-            // A real scheme never does, so rebuild the original basename as
-            // a plain path in that case (see Excerpts::parseUrl() for the
-            // same fix applied to markdown image/link resolution).
-            $parsed_url['path'] = $parsed_url['scheme'] . ':' . ($parsed_url['host'] ?? '') . ($parsed_url['path'] ?? '');
-            unset($parsed_url['scheme'], $parsed_url['host'], $parsed_url['port'], $parsed_url['user'], $parsed_url['pass']);
-        }
-        $media_file = isset($parsed_url['path']) ? $parsed_url['path'] : '';
+        // Decode the path basename once; encoded punctuation belongs to the filename.
+        $media_file = rawurldecode((string) $uri->basename());
 
         $event = new Event([
             'uri' => $uri,
@@ -1032,20 +1075,22 @@ class Grav extends Container
                     // through the chain of actions, so each one is measured
                     // against what the previous ones left.
                     $raster = $medium instanceof ImageMedium;
-                    $size = $raster ? @getimagesize((string) $medium->get('filepath')) : false;
+                    $size = $raster ? ImageFile::decodedSize((string) $medium->get('filepath')) : null;
                     $width = (int) ($size[0] ?? 0);
                     $height = (int) ($size[1] ?? 0);
                     foreach ($uri->query(null, true) as $action => $params) {
                         if (in_array($action, ImageMedium::$magic_actions, true)) {
                             $args = explode(',', (string) $params);
-                            // Reject resize actions whose canvas is above the
-                            // total-pixel ceiling. The GD/Imagick buffer is allocated
-                            // as width*height*4 bytes outside PHP's memory_limit, so
-                            // an unbounded request exhausts RAM. The canvas is
+                            // Reject actions whose canvas is above the
+                            // total-pixel ceiling. A canvas takes at least
+                            // width*height*4 bytes: PHP's bundled GD takes them from
+                            // memory_limit, where running out is a fatal error, and
+                            // Imagick or a system libgd from RAM outside it. The canvas is
                             // measured, not the query numbers: `forceResize=46000`
-                            // and `zoomCrop=46000,1` both allocate 46000x46000.
-                            if ($max_pixels > 0 && $raster && isset(ImageMedium::$magic_resize_actions[$action])) {
-                                $canvas = ImageMedium::urlResizeCanvas($action, $args, $width, $height);
+                            // and `zoomCrop=46000,1` both allocate 46000x46000, and
+                            // `gaussianBlur=14` 8192x8192.
+                            if ($max_pixels > 0 && $raster) {
+                                $canvas = ImageMedium::urlActionCanvas($action, $args, $width, $height);
                                 if ($canvas === null || $canvas[0] > $max_pixels) {
                                     return false;
                                 }
@@ -1055,9 +1100,25 @@ class Grav extends Container
                             call_user_func_array([&$medium, $action], $args);
                         }
                     }
+
+                    // That refuses what it can before the source is decoded, but
+                    // it only predicts the size each action starts from: the Exif
+                    // orientation fix queued ahead of the actions, or a resize
+                    // that declines to enlarge, leaves another size than it
+                    // expects. So every action is measured again as it runs, on
+                    // the image as it really is by then.
+                    if ($max_pixels > 0 && $raster) {
+                        $medium->maxPixels($max_pixels);
+                    }
                 }
 
-                Utils::download($medium->path(), false);
+                try {
+                    $file = $medium->path();
+                } catch (RangeException) {
+                    return false;
+                }
+
+                Utils::download($file, false);
             }
 
             // unsupported media type, try to download it...
@@ -1088,6 +1149,51 @@ class Grav extends Container
         }
 
         // Nothing found
+        return false;
+    }
+
+    /**
+     * Whether the folder belongs to a page that has no file for the active language.
+     *
+     * True when the folder has page files and none of them is one the active
+     * language reads (`Language::getFallbackPageExtensions()`). A folder without
+     * page files belongs to the nearest folder above it that has one.
+     *
+     * @param PageInterface $page
+     * @return bool
+     */
+    protected function isUntranslated(PageInterface $page): bool
+    {
+        /** @var Language $language */
+        $language = $this['language'];
+        if (!$language->enabled()) {
+            return false;
+        }
+
+        $all = $language->getPageExtensions();
+        $usable = $language->getFallbackPageExtensions();
+
+        // The root of the pages tree is never a page, whatever files it holds.
+        for ($folder = $page; $folder instanceof PageInterface && !$folder->root(); $folder = $folder->parent()) {
+            $path = (string)$folder->path();
+            $found = false;
+            foreach (is_dir($path) ? (scandir($path) ?: []) : [] as $filename) {
+                // The extension of a page file starts at the first dot, as in `Pages::recurse()`.
+                $pos = strpos($filename, '.');
+                $extension = $pos ? substr($filename, $pos) : '';
+                if (!in_array($extension, $all, true) || !is_file($path . DIRECTORY_SEPARATOR . $filename)) {
+                    continue;
+                }
+                if (in_array($extension, $usable, true)) {
+                    return false;
+                }
+                $found = true;
+            }
+            if ($found) {
+                return true;
+            }
+        }
+
         return false;
     }
 }

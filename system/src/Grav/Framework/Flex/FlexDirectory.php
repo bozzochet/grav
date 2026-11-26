@@ -21,6 +21,7 @@ use Grav\Common\Utils;
 use Grav\Framework\Cache\Adapter\DoctrineCache;
 use Grav\Framework\Cache\Adapter\MemoryCache;
 use Grav\Framework\Cache\CacheInterface;
+use Grav\Framework\File\Formatter\YamlFormatter;
 use Grav\Framework\Filesystem\Filesystem;
 use Grav\Framework\Flex\Interfaces\FlexCollectionInterface;
 use Grav\Framework\Flex\Interfaces\FlexDirectoryInterface;
@@ -276,6 +277,8 @@ class FlexDirectory implements FlexDirectoryInterface
             'data' => &$data,
         ]));
 
+        YamlFormatter::assertNoMergeKeys($data);
+
         $file = YamlFile::instance($filename);
         if (!empty($data)) {
             $file->save($data);
@@ -464,9 +467,13 @@ class FlexDirectory implements FlexDirectoryInterface
                 } else {
                     $lifetime = $config['lifetime'] ?? 60;
 
-                    $key = $gravCache->getKey();
+                    // Rendered output keeps its own root URL namespace. The index and the objects are stored data,
+                    // the same for every host name the site is requested by: a save has to clear them for all hosts.
+                    $key = $namespace === 'render' ? $gravCache->getKey() : $this->getStorageCacheKey($gravCache);
                     if (Utils::isAdminPlugin()) {
-                        $key = substr($key, 0, -1);
+                        // Admin and site share the Flex cache: drop the '$' the classic admin plugin appends to its
+                        // cache key. The key has no suffix when only $grav['admin'] is registered (API, Admin2).
+                        $key = rtrim($key, '$');
                     }
 
                     $cache = new Psr16Cache($gravCache->getCacheAdapter('flex-objects-' . $this->getFlexType() . $key, $lifetime));
@@ -487,15 +494,39 @@ class FlexDirectory implements FlexDirectoryInterface
     }
 
     /**
+     * Cache key of the stored data: the shared cache key, kept apart by where the directory stores its objects.
+     *
+     * Host names which read the same storage get the same key. Sites (or environments) which have the same
+     * configuration, but keep their objects somewhere else, do not.
+     *
+     * @param Cache $cache
+     * @return string
+     */
+    protected function getStorageCacheKey(Cache $cache): string
+    {
+        /** @var UniformResourceLocator $locator */
+        $locator = Grav::instance()['locator'];
+
+        // The same path the filesystem storages resolve their folder to.
+        $folder = (string)$this->getStorageFolder();
+        $path = $locator->isStream($folder) ? $locator->getResource($folder) : GRAV_ROOT . "/{$folder}";
+
+        return $cache->getSharedKey() . '-' . substr(md5($path), 0, 8);
+    }
+
+    /**
      * Encode a storage key for use as a cache key.
      * Symfony cache reserves characters: {}()/\@:
+     *
+     * The escape character is encoded too, so every storage key has a cache key of
+     * its own and decodeCacheKey() always returns the storage key that was encoded.
      *
      * @param string $key
      * @return string
      */
     protected function encodeCacheKey(string $key): string
     {
-        return str_replace(['/', '\\', '@', ':'], ['__SLASH__', '__BSLASH__', '__AT__', '__COLON__'], $key);
+        return rawurlencode($key);
     }
 
     /**
@@ -506,7 +537,7 @@ class FlexDirectory implements FlexDirectoryInterface
      */
     protected function decodeCacheKey(string $key): string
     {
-        return str_replace(['__SLASH__', '__BSLASH__', '__AT__', '__COLON__'], ['/', '\\', '@', ':'], $key);
+        return rawurldecode($key);
     }
 
     /**
@@ -565,6 +596,11 @@ class FlexDirectory implements FlexDirectoryInterface
     }
 
     /**
+     * Create a new object from its properties.
+     *
+     * Data may come from a request, so it cannot carry the storage metadata (`__META`): the object would otherwise
+     * claim to be stored under another key and the storage would move or delete that file when the object is saved.
+     *
      * @param array $data
      * @param string $key
      * @param bool $validate
@@ -572,13 +608,29 @@ class FlexDirectory implements FlexDirectoryInterface
      */
     public function createObject(array $data, string $key = '', bool $validate = false): FlexObjectInterface
     {
+        unset($data['__META']);
+
+        return $this->createObjectFromStorage($data, $key, $validate);
+    }
+
+    /**
+     * Create an object from a row returned by the storage (or by `$object->prepareStorage()`), including its `__META`.
+     *
+     * @param array $row
+     * @param string $key
+     * @param bool $validate
+     * @return FlexObjectInterface
+     * @internal
+     */
+    public function createObjectFromStorage(array $row, string $key = '', bool $validate = false): FlexObjectInterface
+    {
         /** @phpstan-var class-string $className */
         $className = $this->objectClassName ?: $this->getObjectClass();
         if (!is_a($className, FlexObjectInterface::class, true)) {
             throw new \RuntimeException('Bad object class: ' . $className);
         }
 
-        return new $className($data, $key, $this, $validate);
+        return new $className($row, $key, $this, $validate);
     }
 
     /**
@@ -735,7 +787,7 @@ class FlexDirectory implements FlexDirectoryInterface
                 }
 
                 $key = $row['__META']['key'] ?? $entries[$usedKey]['key'] ?? $usedKey;
-                $object = $this->createObject($row, $key, false);
+                $object = $this->createObjectFromStorage($row, $key, false);
                 $this->objects[$storageKey] = $object;
                 if ($isListed) {
                     // If unserialize works for the object, serialize the object to speed up the loading.
@@ -837,7 +889,9 @@ class FlexDirectory implements FlexDirectoryInterface
      */
     public function reloadIndex(): void
     {
+        // The index and the objects share a cache namespace, rendered output has one of its own.
         $this->getCache('index')->clear();
+        $this->getCache('render')->clear();
         $this->getIndex()::loadEntriesFromStorage($this->getStorage());
 
         $this->indexes = [];
@@ -934,7 +988,8 @@ class FlexDirectory implements FlexDirectoryInterface
 
         $object = $call['object'];
         if ($function === '\Grav\Common\Page\Pages::pageTypes') {
-            $params = [$object instanceof PageInterface && $object->isModule() ? 'modular' : 'standard'];
+            $page = $object instanceof PageInterface ? $object : null;
+            $params = [$page && $page->isModule() ? 'modular' : 'standard', $page];
         }
 
         // Security guard. A registered `data` handler makes Blueprint::init()
