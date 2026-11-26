@@ -270,6 +270,54 @@ class PagesTest extends \PHPUnit\Framework\TestCase
         }
     }
 
+    public function testOfTypeAndNotOfType(): void
+    {
+        $all = $this->pages->all();
+        $templates = [];
+        foreach ($all as $page) {
+            $templates[$page->template()] = true;
+        }
+        self::assertArrayHasKey('blog', $templates);
+
+        $blogOnly = $this->pages->all()->ofType('blog');
+        foreach ($blogOnly as $page) {
+            self::assertSame('blog', $page->template());
+        }
+        self::assertGreaterThan(0, count($blogOnly->toArray()));
+
+        $withoutBlog = $this->pages->all()->notOfType('blog');
+        foreach ($withoutBlog as $page) {
+            self::assertNotSame('blog', $page->template());
+        }
+        self::assertSame(
+            count($all->toArray()),
+            count($blogOnly->toArray()) + count($withoutBlog->toArray())
+        );
+
+        $withoutBlogOrDefault = $this->pages->all()->notOfType(['blog', 'default']);
+        foreach ($withoutBlogOrDefault as $page) {
+            self::assertNotContains($page->template(), ['blog', 'default']);
+        }
+        self::assertGreaterThan(0, count($withoutBlogOrDefault->toArray()));
+    }
+
+    public function testCollectionSortFlagsResolveSortFlagNamesOnly(): void
+    {
+        $slugs = fn($sort_flags): array => array_keys($this->pages->getCollection([
+            'items' => '@root.children',
+            'order' => ['by' => 'title', 'sort_flags' => $sort_flags],
+        ])->toArray());
+
+        // Names of sort flags are resolved and merged as before.
+        self::assertSame($slugs(SORT_STRING | SORT_FLAG_CASE), $slugs(['SORT_STRING', 'SORT_FLAG_CASE']));
+
+        // Any other name used to reach constant(): an undefined one threw, a defined one was read
+        // (PHP_OS, a string, then failed in the bitwise OR). The list comes from page frontmatter
+        // and from collection() in sandboxed page content, so such names are now ignored.
+        self::assertSame($slugs(null), $slugs(['NO_SUCH_CONSTANT', 'PHP_OS', 'E_ALL', 'Grav\\Common\\Grav::NO_SUCH']));
+        self::assertSame($slugs(SORT_STRING), $slugs(['SORT_STRING', 'NO_SUCH_CONSTANT', 'PHP_OS']));
+    }
+
     public function testGetList(): void
     {
         $list = $this->pages->getList();
