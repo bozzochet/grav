@@ -31,6 +31,16 @@ dove devo specificare ESPLICITAMENTE:
 - il remote: original (invece che origin)
 - il branch: master
 
+IN REALTA' E' MEGLIO FARE:
+
+git fetch original
+git merge original/develop
+bin/gpm version
+git status
+git push origin master
+
+evitando di fare aggiornamenti dalla dashboard
+
 -------------------------------------------------------------------------------------------------------------------
 
 Una volta scaricato il mio repo vanno fatte delle operazioni di "install". Le ho messe dentro un script bash, intall.sh
