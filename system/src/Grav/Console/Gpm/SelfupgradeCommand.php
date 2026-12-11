@@ -231,6 +231,10 @@ class SelfupgradeCommand extends GpmCommand
 
                 if (!$answer) {
                     $io->writeln('Aborting...');
+                    if (!$input->isInteractive()) {
+                        // -n takes each prompt's default answer, and for this one that is No (#4459).
+                        $io->writeln('Prompts are off (-n), so the default answer [N] was used. Run <cyan>bin/gpm selfupgrade -y</cyan> to upgrade without being asked.');
+                    }
 
                     return 1;
                 }
@@ -256,8 +260,16 @@ class SelfupgradeCommand extends GpmCommand
                 $io->newLine();
             }
 
+            // The upgrade is done by now: a temporary folder that can't be removed (an open file,
+            // or a VirtualBox shared folder's stale paths) is reported, not failed on (#4457).
             if ($this->tmp && is_dir($this->tmp)) {
-                Folder::delete($this->tmp);
+                try {
+                    Folder::delete($this->tmp);
+                } catch (\Throwable $e) {
+                    $io->writeln("  |- <yellow>Could not remove the temporary folder {$this->tmp}, delete it by hand:</yellow>");
+                    $io->writeln('  |  ' . $e->getMessage());
+                    $this->logUpgrade('warning', 'Could not remove the temporary folder: ' . $e->getMessage());
+                }
             }
 
             return $error;

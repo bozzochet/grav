@@ -2192,16 +2192,16 @@
         },
         {
             "name": "rhukster/dom-sanitizer",
-            "version": "1.0.19",
+            "version": "1.0.21",
             "source": {
                 "type": "git",
                 "url": "https://github.com/rhukster/dom-sanitizer.git",
-                "reference": "b4a19b982b74d2f5f78e683afd2ad00e99a6dc3c"
+                "reference": "d2b9b9bfe23a0bcfc6cec2d74ed069da239a5ab8"
             },
             "dist": {
                 "type": "zip",
-                "url": "https://api.github.com/repos/rhukster/dom-sanitizer/zipball/b4a19b982b74d2f5f78e683afd2ad00e99a6dc3c",
-                "reference": "b4a19b982b74d2f5f78e683afd2ad00e99a6dc3c",
+                "url": "https://api.github.com/repos/rhukster/dom-sanitizer/zipball/d2b9b9bfe23a0bcfc6cec2d74ed069da239a5ab8",
+                "reference": "d2b9b9bfe23a0bcfc6cec2d74ed069da239a5ab8",
                 "shasum": ""
             },
             "require": {
@@ -2231,9 +2231,10 @@
             "description": "A simple but effective DOM/SVG/MathML Sanitizer for PHP 7.4+",
             "support": {
                 "issues": "https://github.com/rhukster/dom-sanitizer/issues",
-                "source": "https://github.com/rhukster/dom-sanitizer/tree/1.0.19"
+                "source": "https://github.com/rhukster/dom-sanitizer/tree/1.0.21"
             },
-            "time": "2026-09-30T16:45:11+00:00"
+            "time": "2026-12-06T00:21:54+00:00",
+            "published-time": "2026-12-06T00:26:09+00:00"
         },
         {
             "name": "rockettheme/toolbox",
@@ -4193,12 +4194,12 @@
             "source": {
                 "type": "git",
                 "url": "https://github.com/getgrav/Twig.git",
-                "reference": "e29a8268bd113154b2f53c62a3b5c98bb8dbae28"
+                "reference": "ba8ab1d7d21f73731cdb55c7d6a3fd70a63cde6b"
             },
             "dist": {
                 "type": "zip",
-                "url": "https://api.github.com/repos/getgrav/Twig/zipball/e29a8268bd113154b2f53c62a3b5c98bb8dbae28",
-                "reference": "e29a8268bd113154b2f53c62a3b5c98bb8dbae28",
+                "url": "https://api.github.com/repos/getgrav/Twig/zipball/ba8ab1d7d21f73731cdb55c7d6a3fd70a63cde6b",
+                "reference": "ba8ab1d7d21f73731cdb55c7d6a3fd70a63cde6b",
                 "shasum": ""
             },
             "require": {
@@ -4259,7 +4260,7 @@
             "support": {
                 "source": "https://github.com/getgrav/Twig/tree/3.x"
             },
-            "time": "2026-11-06T02:42:03+00:00"
+            "time": "2026-12-10T06:25:36+00:00"
         },
         {
             "name": "wikimedia/minify",
@@ -7636,5 +7637,5 @@
     "platform-overrides": {
         "php": "8.3"
     },
-    "plugin-api-version": "2.9.0"
+    "plugin-api-version": "2.11.0"
 }

@@ -103,11 +103,17 @@ final class SandboxDefaults
     }
 
     /**
-     * `raw` is intentionally absent: it is the one filter that defeats Twig
-     * autoescape, so `{{ x|raw }}` on render-time-only data is the sole XSS
-     * vector the save-time content scan can't see. Dropping it keeps that scan
-     * complete. Trusted theme templates (.html.twig) are unsandboxed and can
-     * still use `raw`. The same goes for the `autoescape` tag (see tags()).
+     * `raw` is intentionally absent: it defeats Twig autoescape on any value,
+     * and sandboxed content has no need for it. Trusted theme templates
+     * (.html.twig) are unsandboxed and can still use `raw`. The same goes for
+     * the `autoescape` tag (see tags()).
+     *
+     * `markdown` stays: it renders HTML by design (`escape_markup` is off by
+     * default), so it passes HTML through whatever it is given, request data
+     * included. That is not a gap in a boundary. Page editors write HTML into
+     * their pages as part of their role, and the save-time content scan is a
+     * heuristic (Security::detectXss()) that flags common mistakes, not a
+     * guarantee that rendered content holds no markup.
      *
      * @return list<string>
      */
@@ -400,7 +406,10 @@ final class SandboxDefaults
      * Templates that `{% include %}` in page content renders as a trusted
      * render on Grav's own variables, instead of under the sandbox. The Form
      * plugin's form template, and the data templates its stock `save` body and
-     * the Email plugin's default body include from sandboxed strings. See
+     * the Email plugin's default body include from sandboxed strings. The
+     * `forms/default/data.*` names are listed too: `forms/data.*` only
+     * `{% extends %}` them, so they are the same templates, and form emails and
+     * save bodies in the wild include either name. See
      * TwigEnvironment::includeFromContent(). Sites add more under
      * `security.twig_sandbox.trusted_partials`.
      *
@@ -413,6 +422,9 @@ final class SandboxDefaults
             'forms/data.html.twig',
             'forms/data.txt.twig',
             'forms/data.save.txt.twig',
+            'forms/default/data.html.twig',
+            'forms/default/data.txt.twig',
+            'forms/default/data.save.txt.twig',
         ];
     }
 
@@ -430,6 +442,7 @@ final class SandboxDefaults
     {
         return [
             'forms/data.save.txt.twig',
+            'forms/default/data.save.txt.twig',
         ];
     }
 

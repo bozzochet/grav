@@ -318,6 +318,40 @@ class PagesTest extends \PHPUnit\Framework\TestCase
         self::assertSame($slugs(SORT_STRING), $slugs(['SORT_STRING', 'NO_SUCH_CONSTANT', 'PHP_OS']));
     }
 
+    public function testCollectionsUseTheirOwnSortFlags(): void
+    {
+        $this->grav['config']->set('system.intl_enabled', false);
+        $blog = $this->pages->find('/blog');
+        $post = $this->pages->find('/blog/post-one');
+        $post->title('Post 10');
+        $this->pages->addPage($post);
+
+        $twig = new \Twig\Environment(new \Twig\Loader\ArrayLoader());
+        $template = $twig->createTemplate(<<<'TWIG'
+            {% for child in page.collection({items: '@self.children', order: {by: 'title', sort_flags: [flag]}}) -%}
+                {{ child.title }}|
+            {%- endfor %}
+            TWIG);
+
+        self::assertSame('Post 2|Post 10|', $template->render(['page' => $blog, 'flag' => 'SORT_NATURAL']));
+        self::assertSame('Post 10|Post 2|', $template->render(['page' => $blog, 'flag' => 'SORT_STRING']));
+        self::assertSame('Post 2|Post 10|', $template->render(['page' => $blog, 'flag' => 'SORT_NATURAL']));
+    }
+
+    public function testSortWithFlagsKeepsTheFolderOrder(): void
+    {
+        $this->grav['config']->set('system.intl_enabled', false);
+        $blog = $this->pages->find('/blog');
+        $post = $this->pages->find('/blog/post-one');
+        $post->title('Post 10');
+        $this->pages->addPage($post);
+        $titles = fn(array $sorted): string => implode('|', array_map(fn($path) => $this->pages->get($path)->title(), array_keys($sorted)));
+
+        self::assertSame('Post 10|Post 2', $titles($this->pages->sort($blog, 'title', 'asc', SORT_STRING)));
+        self::assertSame('Post 2|Post 10', $titles($this->pages->sort($blog, 'title')));
+        self::assertSame('Post 2|Post 10', $titles($this->pages->sort($blog, 'title', 'asc', SORT_NATURAL)));
+    }
+
     public function testGetList(): void
     {
         $list = $this->pages->getList();
@@ -383,6 +417,35 @@ class PagesTest extends \PHPUnit\Framework\TestCase
             ["en" => "/localized-category/item", "fr" => "/categorie-localisee/article"],
             $translatedLanguages
         );
+    }
+
+    public function testTranslatedRouteFollowsContentFallback(): void
+    {
+        /** @var UniformResourceLocator $locator */
+        $locator = $this->grav['locator'];
+        $folder = $locator->findResource('tests://');
+
+        $language = $this->grav['language'];
+        $config = $this->grav['config'];
+        $languages = $language->getLanguages();
+        $fallback = $config->get('system.languages.content_fallback');
+
+        try {
+            // fr-ca has no page files of its own and falls back to fr (then en), so its
+            // route must use the fr slug Grav actually serves, not the default-language one.
+            $language->setLanguages(array_merge($languages, ['fr-ca']));
+            $config->set('system.languages.content_fallback', ['fr-ca' => 'fr,en']);
+            $language->resetFallbackPageExtensions();
+
+            $page = $this->pages->get($folder . '/fake/simple-site/user/pages/07.localized-category/01.item');
+            $this->assertInstanceOf(PageInterface::class, $page);
+            $this->assertSame('/categorie-localisee/article', $page->translatedRoute('fr-ca'));
+            $this->assertSame('/localized-category/item', $page->translatedRoute('en'));
+        } finally {
+            $language->setLanguages($languages);
+            $config->set('system.languages.content_fallback', $fallback);
+            $language->resetFallbackPageExtensions();
+        }
     }
 
     public function testGetTypes(): void
